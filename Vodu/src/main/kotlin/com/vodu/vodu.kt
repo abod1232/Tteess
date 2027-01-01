@@ -1,5 +1,6 @@
 package com.vodu
 
+import android.os.Build
 import android.widget.Toast
 import com.fasterxml.jackson.annotation.JsonProperty
 import com.lagradost.cloudstream3.*
@@ -9,10 +10,295 @@ import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
 import com.lagradost.cloudstream3.utils.AppUtils.tryParseJson
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.Qualities
-import org.jsoup.nodes.Element
+import com.lagradost.cloudstream3.utils.getQualityFromName
 import com.lagradost.cloudstream3.utils.newExtractorLink
-import java.net.URLEncoder
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import org.jsoup.Jsoup
+import org.jsoup.nodes.Document
+import org.jsoup.nodes.Element
+import java.io.BufferedReader
+import java.io.IOException
+import java.io.InputStreamReader
+import java.io.OutputStream
+import java.net.*
+import java.security.SecureRandom
+import java.security.cert.X509Certificate
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import javax.net.ssl.*
 
+// =========================================================
+// 1. طبقة الشبكة المخصصة (SNI) + السيرفر المحلي (Local Proxy)
+// =========================================================
+object SniProxyManager {
+    // ===== إعدادات SNI =====
+    var fakeSni: String = "help.twitter.com"
+    const val USER_AGENT =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+
+    private var serverSocket: ServerSocket? = null
+    private var localPort: Int = -1
+    private val executor = Executors.newCachedThreadPool()
+
+    // عميل OkHttp موحد يستخدم SNI المخصص
+    val client: OkHttpClient by lazy {
+        val trustAllCerts = arrayOf<TrustManager>(object : X509TrustManager {
+            override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
+            override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {}
+            override fun getAcceptedIssuers(): Array<X509Certificate> = arrayOf()
+        })
+
+        val sslContext = SSLContext.getInstance("TLS").apply {
+            init(null, trustAllCerts, SecureRandom())
+        }
+
+        val sniSocketFactory = SniSSLSocketFactory(sslContext.socketFactory) { fakeSni }
+
+        OkHttpClient.Builder()
+            .sslSocketFactory(sniSocketFactory, trustAllCerts[0] as X509TrustManager)
+            .hostnameVerifier { _, _ -> true }
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
+    }
+
+    @Synchronized
+    fun ensureStarted(): Int {
+        if (serverSocket != null && !serverSocket!!.isClosed && localPort > 0) {
+            return localPort
+        }
+        val socket = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+        serverSocket = socket
+        localPort = socket.localPort
+
+        Thread({
+            while (!socket.isClosed) {
+                try {
+                    val clientSock = socket.accept()
+                    executor.execute { handleProxyClient(clientSock) }
+                } catch (_: Exception) {
+                    if (socket.isClosed) break
+                }
+            }
+        }, "VoduLocalProxy").apply {
+            isDaemon = true
+            start()
+        }
+        return localPort
+    }
+
+    /** تحويل أي رابط خارجي إلى رابط localhost يمر عبر السيرفر المحلي */
+    fun wrapUrl(originalUrl: String?, extHint: String = ""): String? {
+        if (originalUrl.isNullOrBlank()) return null
+        // لا نمرر روابط يوتيوب أو الروابط المحلية عبر البروكسي
+        if (originalUrl.startsWith("http://127.0.0.1") ||
+            originalUrl.contains("youtube.com", true) ||
+            originalUrl.contains("youtu.be", true)
+        ) {
+            return originalUrl
+        }
+        val port = ensureStarted()
+        val encoded = URLEncoder.encode(originalUrl, "UTF-8")
+        return "http://127.0.0.1:$port/media$extHint?url=$encoded"
+    }
+
+    private fun handleProxyClient(clientSock: Socket) {
+        clientSock.use { sock ->
+            try {
+                sock.soTimeout = 30_000
+                val reader = BufferedReader(InputStreamReader(sock.getInputStream()))
+                val requestLine = reader.readLine() ?: return
+                val parts = requestLine.split(" ")
+                if (parts.size < 2) return
+
+                val method = parts[0].uppercase()
+                val rawPath = parts[1]
+
+                // قراءة ترويسات الطلب القادم من ExoPlayer / Coil
+                val reqHeaders = mutableMapOf<String, String>()
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    if (line.isEmpty()) break
+                    val idx = line.indexOf(':')
+                    if (idx > 0) {
+                        val key = line.substring(0, idx).trim().lowercase()
+                        val value = line.substring(idx + 1).trim()
+                        reqHeaders[key] = value
+                    }
+                }
+
+                val targetUrl = extractUrlParam(rawPath) ?: run {
+                    sendSimpleError(sock.getOutputStream(), 400, "Missing url")
+                    return
+                }
+
+                val upstreamReqBuilder = Request.Builder()
+                    .url(targetUrl)
+                    .header("User-Agent", USER_AGENT)
+                    .header("Accept", "*/*")
+                    .header("Accept-Encoding", "identity")
+                    .header("Referer", "https://movie.vodu.me/")
+
+                reqHeaders["range"]?.let { upstreamReqBuilder.header("Range", it) }
+
+                if (method == "HEAD") {
+                    upstreamReqBuilder.head()
+                } else {
+                    upstreamReqBuilder.get()
+                }
+
+                client.newCall(upstreamReqBuilder.build()).execute().use { upstreamResp ->
+                    val out = sock.getOutputStream()
+                    val isM3u8 = targetUrl.contains(".m3u8", true) ||
+                        (upstreamResp.header("Content-Type")?.contains("mpegurl", true) == true)
+
+                    if (method != "HEAD" && isM3u8 && upstreamResp.isSuccessful) {
+                        // إعادة كتابة روابط المقاطع داخل ملف m3u8 لتمر أيضاً عبر السيرفر المحلي
+                        val rawPlaylist = upstreamResp.body?.string().orEmpty()
+                        val rewritten = rewriteM3u8(rawPlaylist, upstreamResp.request.url.toString())
+                        val bytes = rewritten.toByteArray(Charsets.UTF_8)
+
+                        val headerText = buildString {
+                            append("HTTP/1.1 200 OK\r\n")
+                            append("Content-Type: application/vnd.apple.mpegurl\r\n")
+                            append("Content-Length: ${bytes.size}\r\n")
+                            append("Connection: close\r\n\r\n")
+                        }
+                        out.write(headerText.toByteArray(Charsets.US_ASCII))
+                        out.write(bytes)
+                        out.flush()
+                        return
+                    }
+
+                    writeResponseHeaders(out, upstreamResp)
+                    if (method != "HEAD") {
+                        upstreamResp.body?.byteStream()?.use { input ->
+                            val buffer = ByteArray(256 * 1024) // 256KB مثل سكربت البايثون
+                            while (true) {
+                                val read = input.read(buffer)
+                                if (read == -1) break
+                                out.write(buffer, 0, read)
+                            }
+                            out.flush()
+                        }
+                    }
+                }
+            } catch (_: IOException) {
+                // طبيعي عندما يوقف ExoPlayer الاتصال أو يقوم بـ Seek
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun writeResponseHeaders(out: OutputStream, resp: Response) {
+        val statusMsg = resp.message.ifBlank {
+            if (resp.code == 206) "Partial Content" else "OK"
+        }
+        val sb = StringBuilder()
+        sb.append("HTTP/1.1 ${resp.code} $statusMsg\r\n")
+        listOf("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges").forEach { name ->
+            resp.header(name)?.let { value ->
+                sb.append("$name: $value\r\n")
+            }
+        }
+        sb.append("Connection: close\r\n\r\n")
+        out.write(sb.toString().toByteArray(Charsets.US_ASCII))
+    }
+
+    private fun rewriteM3u8(playlist: String, baseUrl: String): String {
+        val baseUri = try { URI(baseUrl) } catch (_: Exception) { null }
+        return playlist.lines().joinToString("\n") { line ->
+            val trimmed = line.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith("#")) {
+                line
+            } else {
+                val resolved = try {
+                    baseUri?.resolve(trimmed)?.toString() ?: trimmed
+                } catch (_: Exception) {
+                    trimmed
+                }
+                val ext = if (resolved.contains(".m3u8", true)) ".m3u8" else ".ts"
+                wrapUrl(resolved, ext) ?: resolved
+            }
+        }
+    }
+
+    private fun extractUrlParam(rawPath: String): String? {
+        val qIdx = rawPath.indexOf('?')
+        if (qIdx == -1) return null
+        val query = rawPath.substring(qIdx + 1)
+        for (pair in query.split('&')) {
+            val eqIdx = pair.indexOf('=')
+            if (eqIdx > 0 && pair.substring(0, eqIdx) == "url") {
+                return URLDecoder.decode(pair.substring(eqIdx + 1), "UTF-8")
+            }
+        }
+        return null
+    }
+
+    private fun sendSimpleError(out: OutputStream, code: Int, msg: String) {
+        val body = msg.toByteArray()
+        val header = "HTTP/1.1 $code Error\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n"
+        out.write(header.toByteArray(Charsets.US_ASCII))
+        out.write(body)
+        out.flush()
+    }
+}
+
+/** SSLSocketFactory يفرض قيمة SNI مخصصة على كل اتصال TLS */
+private class SniSSLSocketFactory(
+    private val delegate: SSLSocketFactory,
+    private val sniProvider: () -> String
+) : SSLSocketFactory() {
+
+    override fun getDefaultCipherSuites(): Array<String> = delegate.defaultCipherSuites
+    override fun getSupportedCipherSuites(): Array<String> = delegate.supportedCipherSuites
+
+    override fun createSocket(): Socket = applySni(delegate.createSocket())
+    override fun createSocket(s: Socket, host: String, port: Int, autoClose: Boolean): Socket =
+        applySni(delegate.createSocket(s, host, port, autoClose))
+
+    override fun createSocket(host: String, port: Int): Socket =
+        applySni(delegate.createSocket(host, port))
+
+    override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket =
+        applySni(delegate.createSocket(host, port, localHost, localPort))
+
+    override fun createSocket(host: InetAddress, port: Int): Socket =
+        applySni(delegate.createSocket(host, port))
+
+    override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket =
+        applySni(delegate.createSocket(address, port, localAddress, localPort))
+
+    private fun applySni(socket: Socket): Socket {
+        if (socket is SSLSocket) {
+            val sni = sniProvider()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                val params = socket.sslParameters
+                params.serverNames = listOf(SNIHostName(sni))
+                socket.sslParameters = params
+            } else {
+                try {
+                    socket.javaClass
+                        .getMethod("setHostname", String::class.java)
+                        .invoke(socket, sni)
+                } catch (_: Exception) {
+                }
+            }
+        }
+        return socket
+    }
+}
+
+// =========================================================
+// 2. مزوّد Vodu المربوط بالـ SNI والسيرفر المحلي
+// =========================================================
 class VoduProvider : MainAPI() {
     override var mainUrl = "https://movie.vodu.me"
     override var name = "Vodu"
@@ -25,13 +311,10 @@ class VoduProvider : MainAPI() {
         TvType.Anime
     )
 
-    private val siteHeaders = mapOf(
-        "Referer" to "https://movie.vodu.me/",
-        "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-    )
+    private var lastToastTime = 0L
 
     override val mainPage = mainPageOf(
-        "$mainUrl" to "Featured",
+        mainUrl to "Featured",
         "$mainUrl/movies" to "Latest Movies",
         "$mainUrl/series" to "Latest Series",
         "$mainUrl/category/15" to "Turkish Series",
@@ -42,24 +325,74 @@ class VoduProvider : MainAPI() {
         "$mainUrl/category/7" to "Arabic Movies"
     )
 
+    /** جلب المستند عبر عميل SNI */
+    private suspend fun getSniDocument(url: String, timeoutSec: Long = 15): Document =
+        withContext(Dispatchers.IO) {
+            val client = if (timeoutSec == 15L) {
+                SniProxyManager.client
+            } else {
+                SniProxyManager.client.newBuilder()
+                    .connectTimeout(timeoutSec, TimeUnit.SECONDS)
+                    .readTimeout(timeoutSec, TimeUnit.SECONDS)
+                    .build()
+            }
+            val req = Request.Builder()
+                .url(url)
+                .header("Referer", "$mainUrl/")
+                .header("User-Agent", SniProxyManager.USER_AGENT)
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
+                val html = resp.body?.string().orEmpty()
+                Jsoup.parse(html, url)
+            }
+        }
+
+    /** فحص HEAD عبر عميل SNI */
+    private suspend fun checkHeadOk(url: String): Boolean = withContext(Dispatchers.IO) {
+        try {
+            val shortClient = SniProxyManager.client.newBuilder()
+                .connectTimeout(3, TimeUnit.SECONDS)
+                .readTimeout(3, TimeUnit.SECONDS)
+                .build()
+            val req = Request.Builder()
+                .url(url)
+                .head()
+                .header("Referer", "$mainUrl/")
+                .header("User-Agent", SniProxyManager.USER_AGENT)
+                .build()
+            shortClient.newCall(req).execute().use { it.isSuccessful }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private fun fixImageUrl(url: String?): String? {
-        if (url.isNullOrBlank()) return null
-        return url.replace("&amp;", "&").trim()
+        val cleaned = fixUrlNull(url?.replace("&amp;", "&")?.trim()) ?: return null
+        return SniProxyManager.wrapUrl(cleaned, ".jpg")
     }
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
+        val targetUrl = if (page > 1 && request.data != mainUrl) {
+            val sep = if (request.data.contains("?")) "&" else "?"
+            "${request.data}${sep}p=$page"
+        } else {
+            request.data
+        }
+
         val document = try {
-            app.get(request.data, headers = siteHeaders, timeout = 10).document
+            getSniDocument(targetUrl, timeoutSec = 10)
         } catch (e: Exception) {
-            if (e is java.io.IOException ||        // يشمل Canceled, timeout, ConnectException
-                e is java.net.UnknownHostException ||
-                e is javax.net.ssl.SSLException
-            ) {
-                showToast(
-                    "يبدو ان شبكتك لا تدعم فودو تاكد من انك تفتحه في العراق 🇮🇶 وعلى شبكة مدعومة",
-                    Toast.LENGTH_LONG
-                )
-                return newHomePageResponse(emptyList())
+            if (e is IOException || e is UnknownHostException || e is SSLException) {
+                val now = System.currentTimeMillis()
+                if (now - lastToastTime > 10_000L) {
+                    lastToastTime = now
+                    showToast(
+                        "تعذر الاتصال بفودو، تأكد من الشبكة أو إعدادات SNI",
+                        Toast.LENGTH_LONG
+                    )
+                }
+                throw ErrorLoadingException("تعذر الاتصال بـ Vodu")
             }
             throw e
         }
@@ -82,11 +415,16 @@ class VoduProvider : MainAPI() {
             }
         }
 
-        return newHomePageResponse(homeItems)
+        val hasNext = request.data != mainUrl && (
+            document.select("a[rel=next], a:contains(›)").isNotEmpty() ||
+                document.select("ul.flex a[href*='p=${page + 1}']").isNotEmpty()
+        )
+
+        return newHomePageResponse(homeItems, hasNext)
     }
 
     private fun Element.toSearchResponse(): SearchResponse? {
-        val link = this.attr("href") ?: return null
+        val link = fixUrlNull(this.attr("href")) ?: return null
         val title = this.selectFirst("p.truncate")?.text()?.trim() ?: return null
         val poster = fixImageUrl(this.selectFirst("img")?.attr("src"))
         val chipText = this.selectFirst("span.ui-chip")?.text()?.lowercase() ?: ""
@@ -114,7 +452,7 @@ class VoduProvider : MainAPI() {
     override suspend fun search(query: String, page: Int): SearchResponseList? {
         val encoded = URLEncoder.encode(query, "utf-8")
         val searchUrl = "$mainUrl/search?q=$encoded&sort=newest&sortBy=adddate&sortType=desc&p=$page"
-        val document = app.get(searchUrl, headers = siteHeaders).document
+        val document = getSniDocument(searchUrl)
 
         val rawElements = document.select("div.grid a[href*='/item/']")
         if (rawElements.isEmpty()) return null
@@ -133,12 +471,8 @@ class VoduProvider : MainAPI() {
         }
 
         val ql = query.lowercase().trim()
-
         val sortedResults = parsedList
-            .mapIndexed { index, item ->
-                val score = getMatchScore(item.name, ql)
-                Triple(item, score, index)
-            }
+            .mapIndexed { index, item -> Triple(item, getMatchScore(item.name, ql), index) }
             .sortedWith(
                 compareByDescending<Triple<SearchResponse, Int, Int>> { it.second }
                     .thenBy { it.third }
@@ -147,37 +481,32 @@ class VoduProvider : MainAPI() {
             .distinctBy { it.url }
 
         val hasNextPage = document.select("a[rel=next], a:contains(›)").isNotEmpty() ||
-                document.select("ul.flex a[href*='p=${page + 1}']").isNotEmpty()
+            document.select("ul.flex a[href*='p=${page + 1}']").isNotEmpty()
 
         return newSearchResponseList(sortedResults, hasNextPage)
     }
 
     override suspend fun load(url: String): LoadResponse {
-        val document = app.get(url, headers = siteHeaders).document
-
+        val document = getSniDocument(url)
         val title = document.selectFirst("h1")?.text()?.trim() ?: "Unknown"
 
-        val poster = fixImageUrl(
-            document.selectFirst("div.aspect-\\[2\\/3\\] img, div.w-32 img")?.attr("src")
+        val rawPoster = fixUrlNull(
+            document.selectFirst("div.aspect-\\[2\\/3\\] img, div.w-32 img")
+                ?.attr("src")?.replace("&amp;", "&")?.trim()
         )
+        val poster = SniProxyManager.wrapUrl(rawPoster, ".jpg")
 
-        val rawBackdrop = fixImageUrl(
-            document.selectFirst("div.relative.h-\\[45vh\\] img, div.tv-hero img")?.attr("src")
+        val rawBackdrop = fixUrlNull(
+            document.selectFirst("div.relative.h-\\[45vh\\] img, div.tv-hero img")
+                ?.attr("src")?.replace("&amp;", "&")?.trim()
         )
-
-        val backdrop = if (!rawBackdrop.isNullOrBlank()) {
-            try {
-                val check = app.head(rawBackdrop, headers = siteHeaders)
-                if (check.isSuccessful) rawBackdrop else poster
-            } catch (_: Exception) {
-                poster
-            }
+        val backdrop = if (!rawBackdrop.isNullOrBlank() && checkHeadOk(rawBackdrop)) {
+            SniProxyManager.wrapUrl(rawBackdrop, ".jpg")
         } else {
             poster
         }
 
         val plot = document.selectFirst("p.max-w-2xl")?.text()?.trim()
-
         val ratingText = document.selectFirst("span.text-white.font-bold:has(i.fa-star)")?.text()?.trim()
         val score = ratingText?.replace(Regex("[^0-9.]"), "")?.toDoubleOrNull()?.let {
             Score.from10(it)
@@ -196,6 +525,7 @@ class VoduProvider : MainAPI() {
             ?.replace("Genres:", "")
             ?.split(",")
             ?.map { it.trim() }
+            ?.filter { it.isNotBlank() }
 
         val actors = document.select("div:has(> h3:contains(Cast)) a[href*='/actor/']").mapNotNull {
             val actorName = it.selectFirst("p")?.text()?.trim() ?: return@mapNotNull null
@@ -203,27 +533,29 @@ class VoduProvider : MainAPI() {
             Actor(actorName, actorImg)
         }
 
-        val recommendations = document.select("div:has(> h3:contains(More Like This)) a[href*='/item/']").mapNotNull {
-            it.toSearchResponse()
-        }
+        val recommendations = document.select("div:has(> h3:contains(More Like This)) a[href*='/item/']")
+            .mapNotNull { it.toSearchResponse() }
 
-        val trailerId = Regex("""const\s+trailerId\s*=\s*"([^"]+)"""").find(document.html())?.groupValues?.get(1)
+        val trailerId = Regex("""const\s+trailerId\s*=\s*['"]([^'"]+)['"]""")
+            .find(document.html())?.groupValues?.get(1)
         val trailerUrl = if (!trailerId.isNullOrBlank()) "https://www.youtube.com/watch?v=$trailerId" else null
 
         val isSeries = document.select("#seasonTabs, div[id^='seasonPanel_']").isNotEmpty() ||
-                document.select("span.ui-chip").any { it.text().contains("Series", true) }
+            document.select("span.ui-chip").any { it.text().contains("Series", true) }
 
         if (isSeries) {
             val episodes = ArrayList<Episode>()
             val seasonPanels = document.select("div[id^='seasonPanel_']")
 
             seasonPanels.forEachIndexed { index, panel ->
-                val seasonNum = index + 1
+                val seasonNum = Regex("""seasonPanel_(\d+)""").find(panel.id())
+                    ?.groupValues?.get(1)?.toIntOrNull() ?: (index + 1)
                 val epElements = panel.select("a[href*='/play/episode/']")
 
                 epElements.forEachIndexed { epIndex, epElement ->
-                    val epUrl = epElement.attr("href")
-                    val epTitle = epElement.selectFirst("p.font-semibold")?.text()?.trim() ?: "Episode ${epIndex + 1}"
+                    val epUrl = fixUrlNull(epElement.attr("href")) ?: return@forEachIndexed
+                    val epTitle = epElement.selectFirst("p.font-semibold")?.text()?.trim()
+                        ?: "Episode ${epIndex + 1}"
                     val epDesc = epElement.selectFirst("p.text-slate-400")?.text()?.trim()
 
                     episodes.add(
@@ -250,7 +582,8 @@ class VoduProvider : MainAPI() {
                 trailerUrl?.let { addTrailer(it) }
             }
         } else {
-            val playUrl = document.selectFirst("a[href*='/play/']")?.attr("href") ?: url.replace("/item/", "/play/")
+            val playUrl = fixUrlNull(document.selectFirst("a[href*='/play/']")?.attr("href"))
+                ?: url.replace("/item/", "/play/")
 
             return newMovieLoadResponse(title, url, TvType.Movie, playUrl) {
                 this.posterUrl = poster
@@ -273,60 +606,78 @@ class VoduProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val document = app.get(data, headers = siteHeaders).document
+        val document = getSniDocument(data)
         val html = document.html()
-        val qualitiesMatch = Regex("""const\s+qualitiesRaw\s*=\s*(\{.*?\});""").find(html)?.groupValues?.get(1)
+        var foundLinks = false
+
+        val qualitiesMatch = Regex(
+            """const\s+qualitiesRaw\s*=\s*(\{[\s\S]*?\});""",
+            RegexOption.DOT_MATCHES_ALL
+        ).find(html)?.groupValues?.get(1)
+
         if (!qualitiesMatch.isNullOrBlank()) {
             val qualitiesJson = tryParseJson<Map<String, QualityItem>>(qualitiesMatch)
-
             qualitiesJson?.forEach { (label, info) ->
-                val videoUrl = info.url?.replace("\\/", "/") ?: return@forEach
-                val qualityInt = label.toIntOrNull() ?: Qualities.P720.value
+                val rawVideoUrl = fixUrlNull(info.url?.replace("\\/", "/")) ?: return@forEach
+                val isHls = rawVideoUrl.contains(".m3u8", true) ||
+                    info.type?.contains("hls", true) == true ||
+                    info.type?.contains("mpegurl", true) == true
+                val extHint = if (isHls) ".m3u8" else ".mp4"
+                val proxiedUrl = SniProxyManager.wrapUrl(rawVideoUrl, extHint) ?: return@forEach
 
                 callback.invoke(
                     newExtractorLink(
                         source = name,
-                        name = "$name $label" + "p",
-                        url = videoUrl,
+                        name = "$name ${label}p",
+                        url = proxiedUrl,
                     ) {
-                        this.referer = "$mainUrl/"
-                        this.quality = qualityInt
+                        this.quality = getQualityFromName(label)
                     }
                 )
+                foundLinks = true
             }
         } else {
-            val fallbackMatch = Regex("""const\s+fallbackUrl\s*=\s*"([^"]+)"""").find(html)?.groupValues?.get(1)
-            fallbackMatch?.let { rawUrl ->
-                val videoUrl = rawUrl.replace("\\/", "/")
+            val fallbackMatch = Regex("""const\s+fallbackUrl\s*=\s*['"]([^'"]+)['"]""")
+                .find(html)?.groupValues?.get(1)
+            fallbackMatch?.let { raw ->
+                val rawVideoUrl = fixUrlNull(raw.replace("\\/", "/")) ?: return@let
+                val extHint = if (rawVideoUrl.contains(".m3u8", true)) ".m3u8" else ".mp4"
+                val proxiedUrl = SniProxyManager.wrapUrl(rawVideoUrl, extHint) ?: return@let
+
                 callback.invoke(
                     newExtractorLink(
                         source = name,
                         name = "$name Standard",
-                        url = videoUrl,
+                        url = proxiedUrl,
                     ) {
-                        referer = "$mainUrl/"
-                        quality = Qualities.P720.value
+                        this.quality = Qualities.P720.value
                     }
                 )
+                foundLinks = true
             }
         }
 
-        val subtitlesMatch = Regex("""const\s+subtitlesRaw\s*=\s*(\[\{.*?\}\]);""").find(html)?.groupValues?.get(1)
+        val subtitlesMatch = Regex(
+            """const\s+subtitlesRaw\s*=\s*(\[\s*\{[\s\S]*?\}\s*\]);""",
+            RegexOption.DOT_MATCHES_ALL
+        ).find(html)?.groupValues?.get(1)
+
         if (!subtitlesMatch.isNullOrBlank()) {
             val subsJson = tryParseJson<List<SubtitleItem>>(subtitlesMatch)
-
             subsJson?.forEach { sub ->
-                val subUrl = sub.path?.replace("\\/", "/") ?: return@forEach
+                val rawSubUrl = fixUrlNull(sub.path?.replace("\\/", "/")) ?: return@forEach
+                val extHint = ".${sub.format ?: "vtt"}"
+                val proxiedSubUrl = SniProxyManager.wrapUrl(rawSubUrl, extHint) ?: return@forEach
                 subtitleCallback.invoke(
                     SubtitleFile(
                         lang = sub.label ?: "Arabic",
-                        url = subUrl
+                        url = proxiedSubUrl
                     )
                 )
             }
         }
 
-        return true
+        return foundLinks
     }
 
     data class QualityItem(
