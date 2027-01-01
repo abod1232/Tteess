@@ -28,8 +28,10 @@ import java.io.OutputStream
 import java.net.*
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import javax.net.ssl.*
 
 object SniProxyManager {
@@ -41,6 +43,10 @@ object SniProxyManager {
     private var serverSocket: ServerSocket? = null
     private var localPort: Int = -1
     private val executor = Executors.newCachedThreadPool()
+
+    private val urlMap = ConcurrentHashMap<String, String>()
+    private val reverseMap = ConcurrentHashMap<String, String>()
+    private val idCounter = AtomicLong(1)
 
     val client: OkHttpClient by lazy {
         val trustAllCerts = arrayOf<TrustManager>(object : X509TrustManager {
@@ -100,8 +106,19 @@ object SniProxyManager {
             return originalUrl
         }
         val port = ensureStarted()
-        val encoded = URLEncoder.encode(originalUrl, "UTF-8")
-        return "http://127.0.0.1:$port/media$extHint?url=$encoded"
+        val key = "$originalUrl|$extHint"
+        val path = reverseMap.getOrPut(key) {
+            val id = idCounter.getAndIncrement()
+            val cleanExt = when {
+                extHint.startsWith(".") -> extHint
+                extHint.isNotBlank() -> ".$extHint"
+                else -> ""
+            }
+            val p = "/f/$id$cleanExt"
+            urlMap[p] = originalUrl
+            p
+        }
+        return "http://127.0.0.1:$port$path"
     }
 
     private fun handleProxyClient(clientSock: Socket) {
@@ -129,7 +146,7 @@ object SniProxyManager {
                 }
 
                 val targetUrl = extractUrlParam(rawPath) ?: run {
-                    sendSimpleError(sock.getOutputStream(), 400, "Missing url")
+                    sendSimpleError(sock.getOutputStream(), 404, "Not found")
                     return
                 }
 
@@ -147,6 +164,7 @@ object SniProxyManager {
                 client.newCall(upstreamReqBuilder.build()).execute().use { upstreamResp ->
                     val out = sock.getOutputStream()
                     val isM3u8 = targetUrl.contains(".m3u8", true) ||
+                        rawPath.substringBefore('?').endsWith(".m3u8", true) ||
                         (upstreamResp.header("Content-Type")?.contains("mpegurl", true) == true)
 
                     if (method != "HEAD" && isM3u8 && upstreamResp.isSuccessful) {
@@ -166,7 +184,7 @@ object SniProxyManager {
                         return
                     }
 
-                    writeResponseHeaders(out, upstreamResp)
+                    writeResponseHeaders(out, upstreamResp, rawPath)
                     if (method != "HEAD") {
                         upstreamResp.body?.byteStream()?.use { input ->
                             val buffer = ByteArray(256 * 1024)
@@ -185,13 +203,23 @@ object SniProxyManager {
         }
     }
 
-    private fun writeResponseHeaders(out: OutputStream, resp: Response) {
+    private fun writeResponseHeaders(out: OutputStream, resp: Response, rawPath: String) {
         val statusMsg = resp.message.ifBlank {
             if (resp.code == 206) "Partial Content" else "OK"
         }
         val sb = StringBuilder()
         sb.append("HTTP/1.1 ${resp.code} $statusMsg\r\n")
-        listOf("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges").forEach { name ->
+
+        val cleanPath = rawPath.substringBefore('?').lowercase()
+        val contentType = when {
+            cleanPath.endsWith(".vtt") -> "text/vtt; charset=utf-8"
+            cleanPath.endsWith(".srt") -> "application/x-subrip; charset=utf-8"
+            cleanPath.endsWith(".ass") || cleanPath.endsWith(".ssa") -> "text/x-ssa; charset=utf-8"
+            else -> resp.header("Content-Type")
+        }
+        contentType?.let { sb.append("Content-Type: $it\r\n") }
+
+        listOf("Content-Length", "Content-Range", "Accept-Ranges").forEach { name ->
             resp.header(name)?.let { value ->
                 sb.append("$name: $value\r\n")
             }
@@ -219,16 +247,8 @@ object SniProxyManager {
     }
 
     private fun extractUrlParam(rawPath: String): String? {
-        val qIdx = rawPath.indexOf('?')
-        if (qIdx == -1) return null
-        val query = rawPath.substring(qIdx + 1)
-        for (pair in query.split('&')) {
-            val eqIdx = pair.indexOf('=')
-            if (eqIdx > 0 && pair.substring(0, eqIdx) == "url") {
-                return URLDecoder.decode(pair.substring(eqIdx + 1), "UTF-8")
-            }
-        }
-        return null
+        val cleanPath = rawPath.substringBefore('?')
+        return urlMap[cleanPath]
     }
 
     private fun sendSimpleError(out: OutputStream, code: Int, msg: String) {
@@ -739,7 +759,12 @@ class VoduProvider : MainAPI() {
             val subsJson = tryParseJson<List<SubtitleItem>>(subtitlesMatch)
             subsJson?.forEach { sub ->
                 val rawSubUrl = fixUrlNull(sub.path?.replace("\\/", "/")) ?: return@forEach
-                val extHint = ".${sub.format ?: "vtt"}"
+                val fmt = sub.format?.trim()?.lowercase()?.removePrefix(".")
+                val extHint = when {
+                    fmt == "srt" || rawSubUrl.contains(".srt", true) -> ".srt"
+                    fmt == "ass" || fmt == "ssa" || rawSubUrl.contains(".ass", true) -> ".ass"
+                    else -> ".vtt"
+                }
                 val proxiedSubUrl = SniProxyManager.wrapUrl(rawSubUrl, extHint) ?: return@forEach
                 subtitleCallback.invoke(
                     SubtitleFile(
