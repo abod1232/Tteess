@@ -15,6 +15,7 @@ import com.lagradost.cloudstream3.utils.newExtractorLink
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
 import org.jsoup.Jsoup
@@ -30,7 +31,12 @@ import java.security.cert.X509Certificate
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.*
+
+// =========================================================
+// 1. طبقة الشبكة المخصصة (SNI) + السيرفر المحلي (Local Proxy)
+// =========================================================
 object SniProxyManager {
+    // ===== إعدادات SNI =====
     var fakeSni: String = "help.twitter.com"
     const val USER_AGENT =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
@@ -38,6 +44,8 @@ object SniProxyManager {
     private var serverSocket: ServerSocket? = null
     private var localPort: Int = -1
     private val executor = Executors.newCachedThreadPool()
+
+    // عميل OkHttp موحد يستخدم HTTP/1.1 و SNI مخصص
     val client: OkHttpClient by lazy {
         val trustAllCerts = arrayOf<TrustManager>(object : X509TrustManager {
             override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
@@ -52,6 +60,7 @@ object SniProxyManager {
         val sniSocketFactory = SniSSLSocketFactory(sslContext.socketFactory) { fakeSni }
 
         OkHttpClient.Builder()
+            .protocols(listOf(Protocol.HTTP_1_1))
             .sslSocketFactory(sniSocketFactory, trustAllCerts[0] as X509TrustManager)
             .hostnameVerifier { _, _ -> true }
             .connectTimeout(20, TimeUnit.SECONDS)
@@ -111,6 +120,7 @@ object SniProxyManager {
 
                 val method = parts[0].uppercase()
                 val rawPath = parts[1]
+
                 val reqHeaders = mutableMapOf<String, String>()
                 while (true) {
                     val line = reader.readLine() ?: break
@@ -137,11 +147,7 @@ object SniProxyManager {
 
                 reqHeaders["range"]?.let { upstreamReqBuilder.header("Range", it) }
 
-                if (method == "HEAD") {
-                    upstreamReqBuilder.head()
-                } else {
-                    upstreamReqBuilder.get()
-                }
+                if (method == "HEAD") upstreamReqBuilder.head() else upstreamReqBuilder.get()
 
                 client.newCall(upstreamReqBuilder.build()).execute().use { upstreamResp ->
                     val out = sock.getOutputStream()
@@ -168,7 +174,7 @@ object SniProxyManager {
                     writeResponseHeaders(out, upstreamResp)
                     if (method != "HEAD") {
                         upstreamResp.body?.byteStream()?.use { input ->
-                            val buffer = ByteArray(256 * 1024) // 256KB مثل سكربت البايثون
+                            val buffer = ByteArray(256 * 1024)
                             while (true) {
                                 val read = input.read(buffer)
                                 if (read == -1) break
@@ -239,7 +245,6 @@ object SniProxyManager {
     }
 }
 
-/** SSLSocketFactory يفرض قيمة SNI مخصصة على كل اتصال TLS */
 private class SniSSLSocketFactory(
     private val delegate: SSLSocketFactory,
     private val sniProvider: () -> String
@@ -248,41 +253,125 @@ private class SniSSLSocketFactory(
     override fun getDefaultCipherSuites(): Array<String> = delegate.defaultCipherSuites
     override fun getSupportedCipherSuites(): Array<String> = delegate.supportedCipherSuites
 
-    override fun createSocket(): Socket = applySni(delegate.createSocket())
+    override fun createSocket(): Socket = wrap(delegate.createSocket())
     override fun createSocket(s: Socket, host: String, port: Int, autoClose: Boolean): Socket =
-        applySni(delegate.createSocket(s, host, port, autoClose))
+        wrap(delegate.createSocket(s, host, port, autoClose))
 
     override fun createSocket(host: String, port: Int): Socket =
-        applySni(delegate.createSocket(host, port))
+        wrap(delegate.createSocket(host, port))
 
     override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket =
-        applySni(delegate.createSocket(host, port, localHost, localPort))
+        wrap(delegate.createSocket(host, port, localHost, localPort))
 
     override fun createSocket(host: InetAddress, port: Int): Socket =
-        applySni(delegate.createSocket(host, port))
+        wrap(delegate.createSocket(host, port))
 
     override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket =
-        applySni(delegate.createSocket(address, port, localAddress, localPort))
+        wrap(delegate.createSocket(address, port, localAddress, localPort))
 
-    private fun applySni(socket: Socket): Socket {
-        if (socket is SSLSocket) {
-            val sni = sniProvider()
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                val params = socket.sslParameters
-                params.serverNames = listOf(SNIHostName(sni))
-                socket.sslParameters = params
-            } else {
-                try {
-                    socket.javaClass
-                        .getMethod("setHostname", String::class.java)
-                        .invoke(socket, sni)
-                } catch (_: Exception) {
-                }
-            }
-        }
-        return socket
+    private fun wrap(socket: Socket): Socket {
+        return if (socket is SSLSocket) CustomSniSSLSocket(socket, sniProvider()) else socket
     }
 }
+
+/** كلاس وسيط يمنع OkHttp من استبدال SNI ويفرضه لحظة بدء المصافحة */
+private class CustomSniSSLSocket(
+    private val inner: SSLSocket,
+    private val sni: String
+) : SSLSocket() {
+
+    init {
+        applySniNow()
+    }
+
+    private fun applySniNow() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            val params = inner.sslParameters
+            params.serverNames = listOf(SNIHostName(sni))
+            inner.sslParameters = params
+        }
+        try {
+            inner.javaClass.getMethod("setHostname", String::class.java).invoke(inner, sni)
+        } catch (_: Exception) {
+        }
+    }
+
+    override fun startHandshake() {
+        applySniNow()
+        inner.startHandshake()
+    }
+
+    override fun setSSLParameters(params: SSLParameters?) {
+        if (params != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            params.serverNames = listOf(SNIHostName(sni))
+        }
+        inner.sslParameters = params
+    }
+
+    override fun getSSLParameters(): SSLParameters = inner.sslParameters
+    override fun getSupportedCipherSuites(): Array<String> = inner.supportedCipherSuites
+    override fun getEnabledCipherSuites(): Array<String> = inner.enabledCipherSuites
+    override fun setEnabledCipherSuites(suites: Array<out String>?) { inner.enabledCipherSuites = suites }
+    override fun getSupportedProtocols(): Array<String> = inner.supportedProtocols
+    override fun getEnabledProtocols(): Array<String> = inner.enabledProtocols
+    override fun setEnabledProtocols(protocols: Array<out String>?) { inner.enabledProtocols = protocols }
+    override fun getSession(): SSLSession = inner.session
+    override fun addHandshakeCompletedListener(listener: HandshakeCompletedListener?) =
+        inner.addHandshakeCompletedListener(listener)
+    override fun removeHandshakeCompletedListener(listener: HandshakeCompletedListener?) =
+        inner.removeHandshakeCompletedListener(listener)
+    override fun setUseClientMode(mode: Boolean) { inner.useClientMode = mode }
+    override fun getUseClientMode(): Boolean = inner.useClientMode
+    override fun setNeedClientAuth(need: Boolean) { inner.needClientAuth = need }
+    override fun getNeedClientAuth(): Boolean = inner.needClientAuth
+    override fun setWantClientAuth(want: Boolean) { inner.wantClientAuth = want }
+    override fun getWantClientAuth(): Boolean = inner.wantClientAuth
+    override fun setEnableSessionCreation(flag: Boolean) { inner.enableSessionCreation = flag }
+    override fun getEnableSessionCreation(): Boolean = inner.enableSessionCreation
+
+    override fun connect(endpoint: SocketAddress?) = inner.connect(endpoint)
+    override fun connect(endpoint: SocketAddress?, timeout: Int) = inner.connect(endpoint, timeout)
+    override fun bind(bindpoint: SocketAddress?) = inner.bind(bindpoint)
+    override fun getInetAddress(): InetAddress = inner.inetAddress
+    override fun getLocalAddress(): InetAddress = inner.localAddress
+    override fun getPort(): Int = inner.port
+    override fun getLocalPort(): Int = inner.localPort
+    override fun getRemoteSocketAddress(): SocketAddress = inner.remoteSocketAddress
+    override fun getLocalSocketAddress(): SocketAddress = inner.localSocketAddress
+    override fun getInputStream() = inner.inputStream
+    override fun getOutputStream() = inner.outputStream
+    override fun setTcpNoDelay(on: Boolean) { inner.tcpNoDelay = on }
+    override fun getTcpNoDelay(): Boolean = inner.tcpNoDelay
+    override fun setSoLinger(on: Boolean, linger: Int) = inner.setSoLinger(on, linger)
+    override fun getSoLinger(): Int = inner.soLinger
+    override fun sendUrgentData(data: Int) = inner.sendUrgentData(data)
+    override fun setOOBInline(on: Boolean) { inner.oobInline = on }
+    override fun getOOBInline(): Boolean = inner.oobInline
+    override fun setSoTimeout(timeout: Int) { inner.soTimeout = timeout }
+    override fun getSoTimeout(): Int = inner.soTimeout
+    override fun setSendBufferSize(size: Int) { inner.sendBufferSize = size }
+    override fun getSendBufferSize(): Int = inner.sendBufferSize
+    override fun setReceiveBufferSize(size: Int) { inner.receiveBufferSize = size }
+    override fun getReceiveBufferSize(): Int = inner.receiveBufferSize
+    override fun setKeepAlive(on: Boolean) { inner.keepAlive = on }
+    override fun getKeepAlive(): Boolean = inner.keepAlive
+    override fun setTrafficClass(tc: Int) { inner.trafficClass = tc }
+    override fun getTrafficClass(): Int = inner.trafficClass
+    override fun setReuseAddress(on: Boolean) { inner.reuseAddress = on }
+    override fun getReuseAddress(): Boolean = inner.reuseAddress
+    override fun close() = inner.close()
+    override fun shutdownInput() = inner.shutdownInput()
+    override fun shutdownOutput() = inner.shutdownOutput()
+    override fun isConnected(): Boolean = inner.isConnected
+    override fun isBound(): Boolean = inner.isBound
+    override fun isClosed(): Boolean = inner.isClosed
+    override fun isInputShutdown(): Boolean = inner.isInputShutdown
+    override fun isOutputShutdown(): Boolean = inner.isOutputShutdown
+}
+
+// =========================================================
+// 2. مزوّد Vodu المربوط بالـ SNI والسيرفر المحلي
+// =========================================================
 class VoduProvider : MainAPI() {
     override var mainUrl = "https://movie.vodu.me"
     override var name = "Vodu"
@@ -309,7 +398,6 @@ class VoduProvider : MainAPI() {
         "$mainUrl/category/7" to "Arabic Movies"
     )
 
-    /** جلب المستند عبر عميل SNI */
     private suspend fun getSniDocument(url: String, timeoutSec: Long = 15): Document =
         withContext(Dispatchers.IO) {
             val client = if (timeoutSec == 15L) {
@@ -332,7 +420,6 @@ class VoduProvider : MainAPI() {
             }
         }
 
-    /** فحص HEAD عبر عميل SNI */
     private suspend fun checkHeadOk(url: String): Boolean = withContext(Dispatchers.IO) {
         try {
             val shortClient = SniProxyManager.client.newBuilder()
@@ -376,7 +463,7 @@ class VoduProvider : MainAPI() {
                         Toast.LENGTH_LONG
                     )
                 }
-                throw ErrorLoadingException("تعذر الاتصال بـ Vodu")
+                throw ErrorLoadingException("تعذر الاتصال بـ Vodu: ${e.javaClass.simpleName} - ${e.message}")
             }
             throw e
         }
