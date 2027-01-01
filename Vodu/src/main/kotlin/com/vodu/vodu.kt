@@ -31,12 +31,7 @@ import java.security.cert.X509Certificate
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.*
-
-// =========================================================
-// 1. طبقة الشبكة المخصصة (SNI) + السيرفر المحلي (Local Proxy)
-// =========================================================
 object SniProxyManager {
-    // ===== إعدادات SNI =====
     var fakeSni: String = "help.twitter.com"
     const val USER_AGENT =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
@@ -44,8 +39,6 @@ object SniProxyManager {
     private var serverSocket: ServerSocket? = null
     private var localPort: Int = -1
     private val executor = Executors.newCachedThreadPool()
-
-    // عميل OkHttp موحد يستخدم HTTP/1.1 و SNI مخصص
     val client: OkHttpClient by lazy {
         val trustAllCerts = arrayOf<TrustManager>(object : X509TrustManager {
             override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
@@ -368,10 +361,6 @@ private class CustomSniSSLSocket(
     override fun isInputShutdown(): Boolean = inner.isInputShutdown
     override fun isOutputShutdown(): Boolean = inner.isOutputShutdown
 }
-
-// =========================================================
-// 2. مزوّد Vodu المربوط بالـ SNI والسيرفر المحلي
-// =========================================================
 class VoduProvider : MainAPI() {
     override var mainUrl = "https://movie.vodu.me"
     override var name = "Vodu"
