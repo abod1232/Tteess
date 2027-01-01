@@ -1,7 +1,6 @@
 package com.vodu
 
 import android.os.Build
-import android.util.Log
 import android.widget.Toast
 import com.fasterxml.jackson.annotation.JsonProperty
 import com.lagradost.cloudstream3.*
@@ -32,15 +31,17 @@ import java.security.cert.X509Certificate
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.*
+
 object SniProxyManager {
-    private const val TAG = "VoduSNI"
     var fakeSni: String = "help.twitter.com"
+    var refererUrl: String = "https://movie.vodu.me/"
     const val USER_AGENT =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 
     private var serverSocket: ServerSocket? = null
     private var localPort: Int = -1
     private val executor = Executors.newCachedThreadPool()
+
     val client: OkHttpClient by lazy {
         val trustAllCerts = arrayOf<TrustManager>(object : X509TrustManager {
             override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
@@ -73,16 +74,14 @@ object SniProxyManager {
         val socket = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
         serverSocket = socket
         localPort = socket.localPort
-        Log.d(TAG, "Local proxy started on 127.0.0.1:$localPort with SNI=$fakeSni")
 
         Thread({
             while (!socket.isClosed) {
                 try {
                     val clientSock = socket.accept()
                     executor.execute { handleProxyClient(clientSock) }
-                } catch (e: Exception) {
+                } catch (_: Exception) {
                     if (socket.isClosed) break
-                    Log.e(TAG, "Proxy accept error: ${e.message}")
                 }
             }
         }, "VoduLocalProxy").apply {
@@ -92,7 +91,6 @@ object SniProxyManager {
         return localPort
     }
 
-    /** تحويل أي رابط خارجي إلى رابط localhost يمر عبر السيرفر المحلي */
     fun wrapUrl(originalUrl: String?, extHint: String = ""): String? {
         if (originalUrl.isNullOrBlank()) return null
         if (originalUrl.startsWith("http://127.0.0.1") ||
@@ -140,7 +138,7 @@ object SniProxyManager {
                     .header("User-Agent", USER_AGENT)
                     .header("Accept", "*/*")
                     .header("Accept-Encoding", "identity")
-                    .header("Referer", "https://movie.vodu.me/")
+                    .header("Referer", refererUrl)
 
                 reqHeaders["range"]?.let { upstreamReqBuilder.header("Range", it) }
 
@@ -182,8 +180,7 @@ object SniProxyManager {
                     }
                 }
             } catch (_: IOException) {
-            } catch (e: Exception) {
-                Log.e(TAG, "Proxy client error: ${e.message}")
+            } catch (_: Exception) {
             }
         }
     }
@@ -272,7 +269,6 @@ private class SniSSLSocketFactory(
     }
 }
 
-/** كلاس وسيط يمنع OkHttp من استبدال SNI ويفرضه لحظة بدء المصافحة */
 private class CustomSniSSLSocket(
     private val inner: SSLSocket,
     private val sni: String
@@ -366,11 +362,8 @@ private class CustomSniSSLSocket(
     override fun isInputShutdown(): Boolean = inner.isInputShutdown
     override fun isOutputShutdown(): Boolean = inner.isOutputShutdown
 }
-class VoduProvider : MainAPI() {
-    companion object {
-        private const val TAG = "VoduSNI"
-    }
 
+class VoduProvider : MainAPI() {
     override var mainUrl = "https://movie.vodu.me"
     override var name = "Vodu"
     override val hasMainPage = true
@@ -398,7 +391,7 @@ class VoduProvider : MainAPI() {
 
     private suspend fun getSniDocument(url: String, timeoutSec: Long = 15): Document =
         withContext(Dispatchers.IO) {
-            Log.d(TAG, "Fetching via SNI (${SniProxyManager.fakeSni}): $url")
+            SniProxyManager.refererUrl = "$mainUrl/"
             val client = if (timeoutSec == 15L) {
                 SniProxyManager.client
             } else {
@@ -413,7 +406,6 @@ class VoduProvider : MainAPI() {
                 .header("User-Agent", SniProxyManager.USER_AGENT)
                 .build()
             client.newCall(req).execute().use { resp ->
-                Log.d(TAG, "Response ${resp.code} for $url")
                 if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
                 val html = resp.body?.string().orEmpty()
                 Jsoup.parse(html, url)
@@ -454,17 +446,16 @@ class VoduProvider : MainAPI() {
         val document = try {
             getSniDocument(targetUrl, timeoutSec = 15)
         } catch (e: Exception) {
-            Log.e(TAG, "getMainPage failed for $targetUrl", e)
             if (e is IOException || e is UnknownHostException || e is SSLException) {
                 val now = System.currentTimeMillis()
                 if (now - lastToastTime > 10_000L) {
                     lastToastTime = now
                     showToast(
-                        "تعذر الاتصال بفودو (${e.javaClass.simpleName})",
+                        "يبدو ان شبكتك لا تدعم فودو تاكد من انك تفتحه في العراق 🇮🇶 وعلى شبكة مدعومة",
                         Toast.LENGTH_LONG
                     )
                 }
-                throw ErrorLoadingException("تعذر الاتصال بـ Vodu: ${e.javaClass.simpleName} - ${e.message}")
+                throw ErrorLoadingException("تعذر الاتصال بـ Vodu، تأكد من الشبكة وحاول مجدداً")
             }
             throw e
         }
@@ -617,11 +608,15 @@ class VoduProvider : MainAPI() {
 
         if (isSeries) {
             val episodes = ArrayList<Episode>()
+            val seasonTabs = document.select("#seasonTabs button, #seasonTabs a")
             val seasonPanels = document.select("div[id^='seasonPanel_']")
 
             seasonPanels.forEachIndexed { index, panel ->
-                val seasonNum = Regex("""seasonPanel_(\d+)""").find(panel.id())
-                    ?.groupValues?.get(1)?.toIntOrNull() ?: (index + 1)
+                val tabText = seasonTabs.getOrNull(index)?.text().orEmpty()
+                val seasonNum = Regex("""(?:Season|الموسم)\s*(\d+)""", RegexOption.IGNORE_CASE)
+                    .find(tabText)?.groupValues?.get(1)?.toIntOrNull()
+                    ?: (index + 1)
+
                 val epElements = panel.select("a[href*='/play/episode/']")
 
                 epElements.forEachIndexed { epIndex, epElement ->
@@ -629,18 +624,23 @@ class VoduProvider : MainAPI() {
                     val epTitle = epElement.selectFirst("p.font-semibold")?.text()?.trim()
                         ?: "Episode ${epIndex + 1}"
                     val epDesc = epElement.selectFirst("p.text-slate-400")?.text()?.trim()
+                    val epNum = Regex("""(?:Episode|Ep\.?|الحلقة)\s*(\d+)""", RegexOption.IGNORE_CASE)
+                        .find(epTitle)?.groupValues?.get(1)?.toIntOrNull()
+                        ?: (epIndex + 1)
 
                     episodes.add(
                         newEpisode(epUrl) {
                             this.name = epTitle
                             this.season = seasonNum
-                            this.episode = epIndex + 1
+                            this.episode = epNum
                             this.description = epDesc
                             this.posterUrl = poster
                         }
                     )
                 }
             }
+
+            episodes.sortWith(compareBy({ it.season }, { it.episode }))
 
             return newTvSeriesLoadResponse(title, url, TvType.TvSeries, episodes) {
                 this.posterUrl = poster
