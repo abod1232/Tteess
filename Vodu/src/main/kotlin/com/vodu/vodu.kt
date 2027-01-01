@@ -701,83 +701,149 @@ class VoduProvider : MainAPI() {
         val document = getSniDocument(data)
         val html = document.html()
         var foundLinks = false
+        val addedVideos = HashSet<String>()
+        val addedSubs = HashSet<String>()
 
+        fun emitVideo(
+            rawUrl: String?,
+            displayName: String,
+            typeHint: String? = null,
+            qualityValue: Int = Qualities.P720.value
+        ) {
+            val cleaned = fixUrlNull(
+                rawUrl?.replace("\\/", "/")?.replace("&amp;", "&")?.trim()
+            ) ?: return
+            if (!addedVideos.add(cleaned)) return
+
+            val isHls = cleaned.contains(".m3u8", true) ||
+                typeHint?.contains("hls", true) == true ||
+                typeHint?.contains("mpegurl", true) == true
+            val extHint = if (isHls) ".m3u8" else ".mp4"
+            val proxiedUrl = SniProxyManager.wrapUrl(cleaned, extHint) ?: return
+
+            callback.invoke(
+                newExtractorLink(
+                    source = name,
+                    name = displayName,
+                    url = proxiedUrl,
+                ) {
+                    this.quality = qualityValue
+                }
+            )
+            foundLinks = true
+        }
+
+        fun emitSubtitle(
+            rawUrl: String?,
+            rawLabel: String?,
+            rawFormat: String?,
+            langCode: String?
+        ) {
+            val cleaned = fixUrlNull(
+                rawUrl?.replace("\\/", "/")?.replace("&amp;", "&")?.trim()
+            ) ?: return
+            if (!addedSubs.add(cleaned)) return
+
+            val fmt = rawFormat?.trim()?.lowercase()?.removePrefix(".")
+            val extHint = when {
+                fmt == "srt" || cleaned.contains(".srt", true) -> ".srt"
+                fmt == "ass" || fmt == "ssa" ||
+                    cleaned.contains(".ass", true) || cleaned.contains(".ssa", true) -> ".ass"
+                else -> ".vtt"
+            }
+
+            val label = rawLabel?.trim()?.takeIf { it.isNotBlank() } ?: when (langCode?.trim()?.lowercase()) {
+                "ar", "ara" -> "Arabic"
+                "en", "eng" -> "English"
+                "ku", "ckb", "kmr" -> "Kurdish"
+                "tr", "tur" -> "Turkish"
+                "fr", "fre" -> "French"
+                else -> langCode?.takeIf { it.isNotBlank() } ?: "Arabic"
+            }
+
+            val proxiedSubUrl = SniProxyManager.wrapUrl(cleaned, extHint) ?: return
+            subtitleCallback.invoke(
+                SubtitleFile(
+                    lang = label,
+                    url = proxiedSubUrl
+                )
+            )
+        }
+
+        // ===== 1) استخراج روابط الفيديو =====
         val qualitiesMatch = Regex(
-            """const\s+qualitiesRaw\s*=\s*(\{[\s\S]*?\});""",
+            """(?:const|let|var)\s+qualitiesRaw\s*=\s*(\{[\s\S]*?\})\s*;""",
             RegexOption.DOT_MATCHES_ALL
         ).find(html)?.groupValues?.get(1)
 
         if (!qualitiesMatch.isNullOrBlank()) {
             val qualitiesJson = tryParseJson<Map<String, QualityItem>>(qualitiesMatch)
             qualitiesJson?.forEach { (label, info) ->
-                val rawVideoUrl = fixUrlNull(info.url?.replace("\\/", "/")) ?: return@forEach
-                val isHls = rawVideoUrl.contains(".m3u8", true) ||
-                    info.type?.contains("hls", true) == true ||
-                    info.type?.contains("mpegurl", true) == true
-                val extHint = if (isHls) ".m3u8" else ".mp4"
-                val proxiedUrl = SniProxyManager.wrapUrl(rawVideoUrl, extHint) ?: return@forEach
                 val cleanLabel = if (label.endsWith("p", true)) label else "${label}p"
-
-                callback.invoke(
-                    newExtractorLink(
-                        source = name,
-                        name = "$name $cleanLabel",
-                        url = proxiedUrl,
-                    ) {
-                        this.quality = getQualityFromName(label)
-                    }
+                emitVideo(
+                    rawUrl = info.url,
+                    displayName = "$name $cleanLabel",
+                    typeHint = info.type,
+                    qualityValue = getQualityFromName(label)
                 )
-                foundLinks = true
-            }
-        } else {
-            val fallbackMatch = Regex("""const\s+fallbackUrl\s*=\s*['"]([^'"]+)['"]""")
-                .find(html)?.groupValues?.get(1)
-            fallbackMatch?.let { raw ->
-                val rawVideoUrl = fixUrlNull(raw.replace("\\/", "/")) ?: return@let
-                val extHint = if (rawVideoUrl.contains(".m3u8", true)) ".m3u8" else ".mp4"
-                val proxiedUrl = SniProxyManager.wrapUrl(rawVideoUrl, extHint) ?: return@let
-
-                callback.invoke(
-                    newExtractorLink(
-                        source = name,
-                        name = "$name Standard",
-                        url = proxiedUrl,
-                    ) {
-                        this.quality = Qualities.P720.value
-                    }
-                )
-                foundLinks = true
             }
         }
 
-        val subtitlesMatch = Regex(
-            """const\s+subtitlesRaw\s*=\s*(\[\s*\{[\s\S]*?\}\s*\]);""",
-            RegexOption.DOT_MATCHES_ALL
-        ).find(html)?.groupValues?.get(1)
+        if (!foundLinks) {
+            val fallbackUrl = Regex("""(?:const|let|var)\s+fallbackUrl\s*=\s*['"]([^'"]+)['"]""")
+                .find(html)?.groupValues?.get(1)
+            val fallbackType = Regex("""(?:const|let|var)\s+fallbackType\s*=\s*['"]([^'"]+)['"]""")
+                .find(html)?.groupValues?.get(1)
+            emitVideo(
+                rawUrl = fallbackUrl,
+                displayName = "$name Standard",
+                typeHint = fallbackType,
+                qualityValue = Qualities.P720.value
+            )
+        }
 
-        if (!subtitlesMatch.isNullOrBlank()) {
-            val subsJson = tryParseJson<List<SubtitleItem>>(subtitlesMatch)
-            subsJson?.forEach { sub ->
-                val rawSubUrl = fixUrlNull(sub.path?.replace("\\/", "/")) ?: return@forEach
-                val fmt = sub.format?.trim()?.lowercase()?.removePrefix(".")
-                val extHint = when {
-                    fmt == "srt" || rawSubUrl.contains(".srt", true) -> ".srt"
-                    fmt == "ass" || fmt == "ssa" || rawSubUrl.contains(".ass", true) -> ".ass"
-                    else -> ".vtt"
-                }
-                val proxiedSubUrl = SniProxyManager.wrapUrl(rawSubUrl, extHint) ?: return@forEach
-                subtitleCallback.invoke(
-                    SubtitleFile(
-                        lang = sub.label ?: "Arabic",
-                        url = proxiedSubUrl
-                    )
+        if (!foundLinks) {
+            document.select("video source[src], video[src]").forEach { el ->
+                emitVideo(
+                    rawUrl = el.attr("src"),
+                    displayName = "$name Direct",
+                    typeHint = el.attr("type"),
+                    qualityValue = Qualities.P720.value
                 )
             }
+        }
+
+        // ===== 2) استخراج ملفات الترجمة (جميع السيناريوهات) =====
+        // السيناريو الأول والثاني: من JS (buildSubtitleTracks أو subtitlesRaw)
+        val jsSubPatterns = listOf(
+            Regex("""buildSubtitleTracks\s*\(\s*(\[\s*\{[\s\S]*?\}\s*\])\s*\)""", RegexOption.DOT_MATCHES_ALL),
+            Regex("""(?:const|let|var)\s+subtitlesRaw\s*=\s*(\[\s*\{[\s\S]*?\}\s*\])\s*;?""", RegexOption.DOT_MATCHES_ALL)
+        )
+        for (pattern in jsSubPatterns) {
+            val jsonArrayStr = pattern.find(html)?.groupValues?.get(1) ?: continue
+            val subsJson = tryParseJson<List<SubtitleItem>>(jsonArrayStr) ?: continue
+            subsJson.forEach { sub ->
+                emitSubtitle(
+                    rawUrl = sub.path,
+                    rawLabel = sub.label,
+                    rawFormat = sub.format,
+                    langCode = sub.langCode
+                )
+            }
+        }
+
+        // السيناريو الثالث: من وسوم HTML (<track>)
+        document.select("track[src]").forEach { track ->
+            emitSubtitle(
+                rawUrl = track.attr("src"),
+                rawLabel = track.attr("label"),
+                rawFormat = null,
+                langCode = track.attr("srclang")
+            )
         }
 
         return foundLinks
     }
-
     data class QualityItem(
         @JsonProperty("url") val url: String?,
         @JsonProperty("type") val type: String?
