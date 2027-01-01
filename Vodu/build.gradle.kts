@@ -1,4 +1,4 @@
-version = 4
+version = 5
 
 cloudstream {
     description = "تاكد من انك تفتحه في العراق 🇮🇶 وعلى شبكة مدعومة"
