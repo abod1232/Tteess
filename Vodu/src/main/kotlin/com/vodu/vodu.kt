@@ -30,12 +30,7 @@ import java.security.cert.X509Certificate
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.*
-
-// =========================================================
-// 1. طبقة الشبكة المخصصة (SNI) + السيرفر المحلي (Local Proxy)
-// =========================================================
 object SniProxyManager {
-    // ===== إعدادات SNI =====
     var fakeSni: String = "help.twitter.com"
     const val USER_AGENT =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
@@ -43,8 +38,6 @@ object SniProxyManager {
     private var serverSocket: ServerSocket? = null
     private var localPort: Int = -1
     private val executor = Executors.newCachedThreadPool()
-
-    // عميل OkHttp موحد يستخدم SNI المخصص
     val client: OkHttpClient by lazy {
         val trustAllCerts = arrayOf<TrustManager>(object : X509TrustManager {
             override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
@@ -96,7 +89,6 @@ object SniProxyManager {
     /** تحويل أي رابط خارجي إلى رابط localhost يمر عبر السيرفر المحلي */
     fun wrapUrl(originalUrl: String?, extHint: String = ""): String? {
         if (originalUrl.isNullOrBlank()) return null
-        // لا نمرر روابط يوتيوب أو الروابط المحلية عبر البروكسي
         if (originalUrl.startsWith("http://127.0.0.1") ||
             originalUrl.contains("youtube.com", true) ||
             originalUrl.contains("youtu.be", true)
@@ -119,8 +111,6 @@ object SniProxyManager {
 
                 val method = parts[0].uppercase()
                 val rawPath = parts[1]
-
-                // قراءة ترويسات الطلب القادم من ExoPlayer / Coil
                 val reqHeaders = mutableMapOf<String, String>()
                 while (true) {
                     val line = reader.readLine() ?: break
@@ -159,7 +149,6 @@ object SniProxyManager {
                         (upstreamResp.header("Content-Type")?.contains("mpegurl", true) == true)
 
                     if (method != "HEAD" && isM3u8 && upstreamResp.isSuccessful) {
-                        // إعادة كتابة روابط المقاطع داخل ملف m3u8 لتمر أيضاً عبر السيرفر المحلي
                         val rawPlaylist = upstreamResp.body?.string().orEmpty()
                         val rewritten = rewriteM3u8(rawPlaylist, upstreamResp.request.url.toString())
                         val bytes = rewritten.toByteArray(Charsets.UTF_8)
@@ -190,7 +179,6 @@ object SniProxyManager {
                     }
                 }
             } catch (_: IOException) {
-                // طبيعي عندما يوقف ExoPlayer الاتصال أو يقوم بـ Seek
             } catch (_: Exception) {
             }
         }
@@ -295,10 +283,6 @@ private class SniSSLSocketFactory(
         return socket
     }
 }
-
-// =========================================================
-// 2. مزوّد Vodu المربوط بالـ SNI والسيرفر المحلي
-// =========================================================
 class VoduProvider : MainAPI() {
     override var mainUrl = "https://movie.vodu.me"
     override var name = "Vodu"
