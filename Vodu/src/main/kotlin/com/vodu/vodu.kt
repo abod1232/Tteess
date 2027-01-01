@@ -769,8 +769,6 @@ class VoduProvider : MainAPI() {
                 )
             )
         }
-
-        // ===== 1) استخراج روابط الفيديو =====
         val qualitiesMatch = Regex(
             """(?:const|let|var)\s+qualitiesRaw\s*=\s*(\{[\s\S]*?\})\s*;""",
             RegexOption.DOT_MATCHES_ALL
@@ -812,9 +810,6 @@ class VoduProvider : MainAPI() {
                 )
             }
         }
-
-        // ===== 2) استخراج ملفات الترجمة (جميع السيناريوهات) =====
-        // السيناريو الأول والثاني: من JS (buildSubtitleTracks أو subtitlesRaw)
         val jsSubPatterns = listOf(
             Regex("""buildSubtitleTracks\s*\(\s*(\[\s*\{[\s\S]*?\}\s*\])\s*\)""", RegexOption.DOT_MATCHES_ALL),
             Regex("""(?:const|let|var)\s+subtitlesRaw\s*=\s*(\[\s*\{[\s\S]*?\}\s*\])\s*;?""", RegexOption.DOT_MATCHES_ALL)
@@ -831,8 +826,6 @@ class VoduProvider : MainAPI() {
                 )
             }
         }
-
-        // السيناريو الثالث: من وسوم HTML (<track>)
         document.select("track[src]").forEach { track ->
             emitSubtitle(
                 rawUrl = track.attr("src"),
