@@ -704,33 +704,17 @@ class VoduProvider : MainAPI() {
         val addedVideos = HashSet<String>()
         val addedSubs = HashSet<String>()
 
-        fun emitVideo(
-            rawUrl: String?,
-            displayName: String,
-            typeHint: String? = null,
-            qualityValue: Int = Qualities.P720.value
-        ) {
+        fun prepareVideoUrl(rawUrl: String?, typeHint: String? = null): String? {
             val cleaned = fixUrlNull(
                 rawUrl?.replace("\\/", "/")?.replace("&amp;", "&")?.trim()
-            ) ?: return
-            if (!addedVideos.add(cleaned)) return
+            ) ?: return null
+            if (!addedVideos.add(cleaned)) return null
 
             val isHls = cleaned.contains(".m3u8", true) ||
                 typeHint?.contains("hls", true) == true ||
                 typeHint?.contains("mpegurl", true) == true
             val extHint = if (isHls) ".m3u8" else ".mp4"
-            val proxiedUrl = SniProxyManager.wrapUrl(cleaned, extHint) ?: return
-
-            callback.invoke(
-                newExtractorLink(
-                    source = name,
-                    name = displayName,
-                    url = proxiedUrl,
-                ) {
-                    this.quality = qualityValue
-                }
-            )
-            foundLinks = true
+            return SniProxyManager.wrapUrl(cleaned, extHint)
         }
 
         fun emitSubtitle(
@@ -769,6 +753,7 @@ class VoduProvider : MainAPI() {
                 )
             )
         }
+
         val qualitiesMatch = Regex(
             """(?:const|let|var)\s+qualitiesRaw\s*=\s*(\{[\s\S]*?\})\s*;""",
             RegexOption.DOT_MATCHES_ALL
@@ -776,14 +761,21 @@ class VoduProvider : MainAPI() {
 
         if (!qualitiesMatch.isNullOrBlank()) {
             val qualitiesJson = tryParseJson<Map<String, QualityItem>>(qualitiesMatch)
-            qualitiesJson?.forEach { (label, info) ->
-                val cleanLabel = if (label.endsWith("p", true)) label else "${label}p"
-                emitVideo(
-                    rawUrl = info.url,
-                    displayName = "$name $cleanLabel",
-                    typeHint = info.type,
-                    qualityValue = getQualityFromName(label)
-                )
+            if (qualitiesJson != null) {
+                for ((label, info) in qualitiesJson) {
+                    val proxiedUrl = prepareVideoUrl(info.url, info.type) ?: continue
+                    val cleanLabel = if (label.endsWith("p", true)) label else "${label}p"
+                    callback.invoke(
+                        newExtractorLink(
+                            source = name,
+                            name = "$name $cleanLabel",
+                            url = proxiedUrl,
+                        ) {
+                            this.quality = getQualityFromName(label)
+                        }
+                    )
+                    foundLinks = true
+                }
             }
         }
 
@@ -792,24 +784,37 @@ class VoduProvider : MainAPI() {
                 .find(html)?.groupValues?.get(1)
             val fallbackType = Regex("""(?:const|let|var)\s+fallbackType\s*=\s*['"]([^'"]+)['"]""")
                 .find(html)?.groupValues?.get(1)
-            emitVideo(
-                rawUrl = fallbackUrl,
-                displayName = "$name Standard",
-                typeHint = fallbackType,
-                qualityValue = Qualities.P720.value
-            )
+            val proxiedUrl = prepareVideoUrl(fallbackUrl, fallbackType)
+            if (proxiedUrl != null) {
+                callback.invoke(
+                    newExtractorLink(
+                        source = name,
+                        name = "$name Standard",
+                        url = proxiedUrl,
+                    ) {
+                        this.quality = Qualities.P720.value
+                    }
+                )
+                foundLinks = true
+            }
         }
 
         if (!foundLinks) {
-            document.select("video source[src], video[src]").forEach { el ->
-                emitVideo(
-                    rawUrl = el.attr("src"),
-                    displayName = "$name Direct",
-                    typeHint = el.attr("type"),
-                    qualityValue = Qualities.P720.value
+            for (el in document.select("video source[src], video[src]")) {
+                val proxiedUrl = prepareVideoUrl(el.attr("src"), el.attr("type")) ?: continue
+                callback.invoke(
+                    newExtractorLink(
+                        source = name,
+                        name = "$name Direct",
+                        url = proxiedUrl,
+                    ) {
+                        this.quality = Qualities.P720.value
+                    }
                 )
+                foundLinks = true
             }
         }
+
         val jsSubPatterns = listOf(
             Regex("""buildSubtitleTracks\s*\(\s*(\[\s*\{[\s\S]*?\}\s*\])\s*\)""", RegexOption.DOT_MATCHES_ALL),
             Regex("""(?:const|let|var)\s+subtitlesRaw\s*=\s*(\[\s*\{[\s\S]*?\}\s*\])\s*;?""", RegexOption.DOT_MATCHES_ALL)
@@ -817,7 +822,7 @@ class VoduProvider : MainAPI() {
         for (pattern in jsSubPatterns) {
             val jsonArrayStr = pattern.find(html)?.groupValues?.get(1) ?: continue
             val subsJson = tryParseJson<List<SubtitleItem>>(jsonArrayStr) ?: continue
-            subsJson.forEach { sub ->
+            for (sub in subsJson) {
                 emitSubtitle(
                     rawUrl = sub.path,
                     rawLabel = sub.label,
@@ -826,7 +831,8 @@ class VoduProvider : MainAPI() {
                 )
             }
         }
-        document.select("track[src]").forEach { track ->
+
+        for (track in document.select("track[src]")) {
             emitSubtitle(
                 rawUrl = track.attr("src"),
                 rawLabel = track.attr("label"),
