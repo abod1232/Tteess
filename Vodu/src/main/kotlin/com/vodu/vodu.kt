@@ -1,6 +1,7 @@
 package com.vodu
 
 import android.os.Build
+import android.util.Log
 import android.widget.Toast
 import com.fasterxml.jackson.annotation.JsonProperty
 import com.lagradost.cloudstream3.*
@@ -31,7 +32,14 @@ import java.security.cert.X509Certificate
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.*
+
+// =========================================================
+// 1. طبقة الشبكة المخصصة (SNI) + السيرفر المحلي (Local Proxy)
+// =========================================================
 object SniProxyManager {
+    private const val TAG = "VoduSNI"
+
+    // ===== إعدادات SNI =====
     var fakeSni: String = "help.twitter.com"
     const val USER_AGENT =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
@@ -39,6 +47,8 @@ object SniProxyManager {
     private var serverSocket: ServerSocket? = null
     private var localPort: Int = -1
     private val executor = Executors.newCachedThreadPool()
+
+    // عميل OkHttp موحد يستخدم HTTP/1.1 و SNI مخصص
     val client: OkHttpClient by lazy {
         val trustAllCerts = arrayOf<TrustManager>(object : X509TrustManager {
             override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
@@ -71,14 +81,16 @@ object SniProxyManager {
         val socket = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
         serverSocket = socket
         localPort = socket.localPort
+        Log.d(TAG, "Local proxy started on 127.0.0.1:$localPort with SNI=$fakeSni")
 
         Thread({
             while (!socket.isClosed) {
                 try {
                     val clientSock = socket.accept()
                     executor.execute { handleProxyClient(clientSock) }
-                } catch (_: Exception) {
+                } catch (e: Exception) {
                     if (socket.isClosed) break
+                    Log.e(TAG, "Proxy accept error: ${e.message}")
                 }
             }
         }, "VoduLocalProxy").apply {
@@ -178,7 +190,8 @@ object SniProxyManager {
                     }
                 }
             } catch (_: IOException) {
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                Log.e(TAG, "Proxy client error: ${e.message}")
             }
         }
     }
@@ -361,7 +374,15 @@ private class CustomSniSSLSocket(
     override fun isInputShutdown(): Boolean = inner.isInputShutdown
     override fun isOutputShutdown(): Boolean = inner.isOutputShutdown
 }
+
+// =========================================================
+// 2. مزوّد Vodu المربوط بالـ SNI والسيرفر المحلي
+// =========================================================
 class VoduProvider : MainAPI() {
+    companion object {
+        private const val TAG = "VoduSNI"
+    }
+
     override var mainUrl = "https://movie.vodu.me"
     override var name = "Vodu"
     override val hasMainPage = true
@@ -389,6 +410,7 @@ class VoduProvider : MainAPI() {
 
     private suspend fun getSniDocument(url: String, timeoutSec: Long = 15): Document =
         withContext(Dispatchers.IO) {
+            Log.d(TAG, "Fetching via SNI (${SniProxyManager.fakeSni}): $url")
             val client = if (timeoutSec == 15L) {
                 SniProxyManager.client
             } else {
@@ -403,6 +425,7 @@ class VoduProvider : MainAPI() {
                 .header("User-Agent", SniProxyManager.USER_AGENT)
                 .build()
             client.newCall(req).execute().use { resp ->
+                Log.d(TAG, "Response ${resp.code} for $url")
                 if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
                 val html = resp.body?.string().orEmpty()
                 Jsoup.parse(html, url)
@@ -441,14 +464,15 @@ class VoduProvider : MainAPI() {
         }
 
         val document = try {
-            getSniDocument(targetUrl, timeoutSec = 10)
+            getSniDocument(targetUrl, timeoutSec = 15)
         } catch (e: Exception) {
+            Log.e(TAG, "getMainPage failed for $targetUrl", e)
             if (e is IOException || e is UnknownHostException || e is SSLException) {
                 val now = System.currentTimeMillis()
                 if (now - lastToastTime > 10_000L) {
                     lastToastTime = now
                     showToast(
-                        "تعذر الاتصال بفودو، تأكد من الشبكة أو إعدادات SNI",
+                        "تعذر الاتصال بفودو (${e.javaClass.simpleName})",
                         Toast.LENGTH_LONG
                     )
                 }
@@ -684,11 +708,12 @@ class VoduProvider : MainAPI() {
                     info.type?.contains("mpegurl", true) == true
                 val extHint = if (isHls) ".m3u8" else ".mp4"
                 val proxiedUrl = SniProxyManager.wrapUrl(rawVideoUrl, extHint) ?: return@forEach
+                val cleanLabel = if (label.endsWith("p", true)) label else "${label}p"
 
                 callback.invoke(
                     newExtractorLink(
                         source = name,
-                        name = "$name ${label}p",
+                        name = "$name $cleanLabel",
                         url = proxiedUrl,
                     ) {
                         this.quality = getQualityFromName(label)
